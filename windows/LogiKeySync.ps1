@@ -11,6 +11,8 @@ param(
     [string]$KeyPath = (Join-Path $PSScriptRoot 'LogiKeySync.key'),
     [Parameter(ParameterSetName='Run')][ValidateRange(1024,65535)][int]$Port = 45831,
     [Parameter(ParameterSetName='Run')][ValidateSet('Bluetooth','Bolt')][string]$Profile = 'Bluetooth',
+    [Parameter(ParameterSetName='Run')][ValidateRange(1,6)][int]$KeyboardSlot = 1,
+    [Parameter(ParameterSetName='Run')][ValidateRange(1,6)][int]$MouseSlot,
     [Parameter(ParameterSetName='Run')][switch]$Fast,
     [Parameter(ParameterSetName='Run')][switch]$Apply
 )
@@ -39,7 +41,11 @@ if ($InitKey) {
 }
 
 if ($Profile -eq 'Bolt' -and $Fast) {
-    throw 'Bolt uses receiver presence polling; omit -Fast.'
+    throw 'Bolt already uses receiver link events; omit -Fast.'
+}
+
+if ($Profile -eq 'Bolt' -and (-not $MouseSlot -or $MouseSlot -eq $KeyboardSlot)) {
+    throw 'Bolt requires -MouseSlot 1..6, different from -KeyboardSlot (default 1).'
 }
 
 $PeerChannel = 3 - $LocalChannel
@@ -109,53 +115,7 @@ function Invoke-Mx([string[]]$Arguments) {
     } finally { $ErrorActionPreference = $previous }
 }
 
-function ConvertFrom-BoltProbe {
-    param($Result, [int]$Channel)
-    $detail = [string]$Result.Text
-$detail = ($detail -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -First 1)
-if (-not $detail) { $detail = '(no output)' }
-if ($detail.Length -gt 300) { $detail = $detail.Substring(0,300) }
-$bad = [pscustomobject]@{ Valid=$false; Detail=("Bolt probe exit={0}: {1}" -f $Result.Code,$detail) }
-    if ($Result.Code -eq 1 -and $Result.Text -match 'No Logitech device supporting ChangeHost found') {
-        return [pscustomobject]@{ Valid=$true; Keyboard=$false; Mouse=$false; Unexpected=$false }
-    }
-    if ($Result.Code -ne 0) { return $bad }
-    try { $entries = @(ConvertFrom-Json -InputObject $Result.Text -ErrorAction Stop) }
-    catch { return $bad }
-    if ($entries.Count -eq 0) { return $bad }
-
-    $keyboard = 0
-    $mouse = 0
-    $unexpected = $false
-    foreach ($entry in $entries) {
-        # Receiver HID++ root feature discovery is evidence of presence even
-        # when ChangeHost.GetHostInfo does not return hosts/channel.
-        if ($entry.transport -ne 'receiver' -or $entry.device_index -notin (1..6) -or
-            $entry.report_id -notin @(16,17) -or $entry.feature_index -notin (1..254)) {
-            $unexpected = $true
-            continue
-        }
-        if ($null -ne $entry.channel -and $entry.channel -ne $Channel) {
-            $unexpected = $true
-            continue
-        }
-        if ($entry.product -ieq 'MX Keys S' -and ($null -eq $entry.hosts -or $entry.hosts -eq 3)) {
-            $keyboard++
-        } elseif ($entry.product -ieq 'MX Ergo S' -and ($null -eq $entry.hosts -or $entry.hosts -eq 2)) {
-            $mouse++
-        } else {
-            $unexpected = $true
-        }
-    }
-    if ($keyboard -gt 1 -or $mouse -gt 1) { $unexpected = $true }
-    return [pscustomobject]@{ Valid=$true; Keyboard=($keyboard -eq 1); Mouse=($mouse -eq 1); Unexpected=$unexpected }
-}
-
 function Get-DeviceState {
-    if ($Profile -eq 'Bolt') {
-        $probe = Invoke-Mx @('-Info','-All','-NoCache','-Json','-IgnoreConfig')
-        return (ConvertFrom-BoltProbe $probe $LocalChannel)
-    }
     $result = Invoke-Mx @('-Info','-All')
     $entries = [regex]::Matches($result.Text,
         '(?im)^ChangeHost\s*:\s*feature index\s*(0x[0-9a-f]+)\s*\r?\nchannels\s*:\s*(\d+),\s*currently on\s*(\d+)')
@@ -283,6 +243,148 @@ function New-Arrival {
     }
 }
 
+# Bolt: short HID++ 1.0 report 0x10, sub-id 0x41, protocol 0x10.
+# No periodic feature discovery. The source creates a new signed challenge on
+# an explicit DOWN; the peer answers only after its own recent explicit UP.
+# A challenge is consumed once, and a local UP cancels it immediately.
+function New-BoltState {
+    [pscustomobject]@{ Keyboard=$null; UpAt=$null; DownAt=$null; Nonce=$null; NextRequestAt=0L }
+}
+
+function Set-BoltLink($State, [bool]$Up, [long]$At) {
+    if ($null -ne $State.Keyboard -and $State.Keyboard -eq $Up) { return $false }
+    $State.Keyboard = $Up
+    if ($Up) {
+        $State.UpAt=$At; $State.DownAt=$null; $State.Nonce=$null
+    } else {
+        $State.UpAt=$null; $State.DownAt=$At
+        $State.Nonce=[Guid]::NewGuid().ToString('N'); $State.NextRequestAt=$At
+    }
+    return $true
+}
+
+function Test-BoltRecentUp($State, [long]$At, [long]$Window) {
+    return ($null -ne $State.Keyboard -and $State.Keyboard -and
+        $null -ne $State.UpAt -and $At -ge $State.UpAt -and ($At-$State.UpAt) -le $Window)
+}
+
+function Test-BoltPending($State, [string]$Nonce, [long]$At, [long]$Window) {
+    return ($null -ne $State.Keyboard -and -not $State.Keyboard -and
+        $null -ne $State.DownAt -and $State.Nonce -and $State.Nonce -ceq $Nonce -and
+        $At -ge $State.DownAt -and ($At-$State.DownAt) -le $Window)
+}
+
+function Send-BoltPacket($Socket, $Endpoint, [string]$Kind, [string]$Nonce) {
+    $payload = "LKS2|$Kind|$LocalChannel|$Nonce"
+    $packet = [Text.Encoding]::UTF8.GetBytes("$payload|$(Get-Signature $payload)")
+    [void]$Socket.Send($packet,$packet.Length,$Endpoint)
+}
+
+function Invoke-BoltRelay {
+    $listener = $null
+    $socket = $null
+    try {
+        $probePath = Join-Path $PSScriptRoot 'itsLogi-BoltProbe.ps1'
+        if (-not (Test-Path -LiteralPath $probePath -PathType Leaf)) {
+            throw 'Missing itsLogi-BoltProbe.ps1; update all three scripts together.'
+        }
+        & $probePath -LoadOnly
+        $ifaces = @([ItsLogiBoltListenerV2]::Enumerate(0x046D,0xC548) | Where-Object {
+            $_.UsagePage -eq 0xFF00 -and $_.Usage -eq 1 -and $_.InLen -eq 7
+        })
+        if ($ifaces.Count -ne 1) { throw 'Expected exactly one Bolt short-report input collection.' }
+        $listener = [ItsLogiBoltListenerV2]::new($ifaces[0])
+        $socket = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new($localAddress,$Port))
+        $peerEp = [Net.IPEndPoint]::new($peerAddress,$Port)
+        $state = New-BoltState
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $window = 8000L
+        $confirmed = $null
+        Write-Log "LogiKeySync profile=Bolt channel $LocalChannel <-> $PeerChannel, $LocalIP -> $PeerIP UDP $Port"
+        if ($Apply) { Write-Log 'APPLY: relay active.' } else { Write-Log 'DRY RUN: no devices will be switched.' }
+        Write-Log "READY: Bolt link notifications; keyboard slot=$KeyboardSlot, mouse slot=$MouseSlot. No polling; initial state unknown (Ctrl+C to stop)."
+
+        while ($true) {
+            # Drain available reports before considering any network command.
+            for ($n=0; $n -lt 128 -and $listener.Pending; $n++) {
+                $line = $listener.Poll()
+                if ($line -match '^report=0x10 slot=(\d+) sub=0x40 unpair-notification$') {
+                    if ([int]$Matches[1] -in @($KeyboardSlot,$MouseSlot)) {
+                        throw 'Configured Bolt device unpaired; restart after verifying pairing.'
+                    }
+                }
+                if ($line -match '^report=0x10 slot=(\d+) sub=0x41 protocol=Bolt flags=0x[0-9A-F]{2} link=(UP|DOWN)$') {
+                    if ([int]$Matches[1] -ne $KeyboardSlot) { continue }
+                    $up = $Matches[2] -eq 'UP'
+                    if (Set-BoltLink $state $up $timer.ElapsedMilliseconds) {
+                        $confirmed = $null
+                        if ($up) {
+                            Write-Log 'Bolt keyboard link=UP; ready to confirm a fresh peer departure.'
+                        } else {
+                            Write-Log 'Bolt keyboard link=DOWN; requesting authenticated peer confirmation.'
+                        }
+                    }
+                }
+            }
+            if ($listener.Pending) { continue }
+
+            $now = $timer.ElapsedMilliseconds
+            if ($state.Nonce -and -not (Test-BoltPending $state $state.Nonce $now $window)) {
+                Write-Log 'Departure expired without peer confirmation; no switch.'
+                $state.Nonce=$null; $confirmed=$null
+            }
+            if ($state.Nonce -and $now -ge $state.NextRequestAt) {
+                try { Send-BoltPacket $socket $peerEp 'REQ' $state.Nonce }
+                catch { Write-Log "Peer send failed: $($_.Exception.Message)" }
+                $state.NextRequestAt=$now+200
+            }
+
+            for ($n=0; $n -lt 64 -and $socket.Available -gt 0; $n++) {
+                $sender=[Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+                $bytes=$socket.Receive([ref]$sender)
+                if (-not $sender.Address.Equals($peerAddress) -or $sender.Port -ne $Port -or $bytes.Length -gt 256) { continue }
+                $parts=[Text.Encoding]::UTF8.GetString($bytes).Split('|')
+                if ($parts.Length -ne 5 -or $parts[0] -cne 'LKS2' -or
+                    $parts[1] -cnotin @('REQ','ACK') -or $parts[2] -cne "$PeerChannel" -or
+                    $parts[3] -cnotmatch '^[0-9a-f]{32}$') { continue }
+                if (-not (Test-Signature ($parts[0..3] -join '|') $parts[4])) { continue }
+                $now=$timer.ElapsedMilliseconds
+                if ($parts[1] -ceq 'REQ' -and -not $listener.Pending -and
+                    (Test-BoltRecentUp $state $now $window)) {
+                    try { Send-BoltPacket $socket $peerEp 'ACK' $parts[3] }
+                    catch { Write-Log "Peer response failed: $($_.Exception.Message)" }
+                } elseif ($parts[1] -ceq 'ACK' -and (Test-BoltPending $state $parts[3] $now $window)) {
+                    $confirmed=$parts[3]
+                }
+            }
+
+            $now=$timer.ElapsedMilliseconds
+            if ($confirmed -and -not $listener.Pending -and (Test-BoltPending $state $confirmed $now $window)) {
+                $elapsed=$now-$state.DownAt
+                $state.Nonce=$null; $confirmed=$null
+                Write-Log "Authenticated peer keyboard confirmation (local departure +$elapsed ms)."
+                if ($Apply) {
+                    Write-Log "Sending mouse-only switch command to channel $PeerChannel (Bolt slot $MouseSlot)."
+                    $result=Invoke-Mx @('-ExactReceiverName','MX Ergo S','-BoltSlot',"$MouseSlot",'-Channel',"$PeerChannel")
+                    Write-Log ("mxswitch exit={0}: {1}" -f $result.Code,$result.Text)
+                } else {
+                    Write-Log "WOULD SWITCH mouse to channel $PeerChannel (Bolt slot $MouseSlot; no hardware command)."
+                }
+            }
+            Start-Sleep -Milliseconds 20
+        }
+    } finally {
+        if ($null -ne $listener) { try { $listener.Dispose() } catch {} }
+        if ($null -ne $socket) { $socket.Dispose() }
+        if ($null -ne $key) { [Array]::Clear($key,0,$key.Length) }
+    }
+}
+
+if ($Profile -eq 'Bolt') {
+    Invoke-BoltRelay
+    return
+}
+
 $udp = $null
 $monitor = $null
 try {
@@ -330,17 +432,6 @@ try {
             $state = Get-DeviceState
         }
         $now = [datetime]::UtcNow
-        if ($Profile -eq 'Bolt' -and (-not $state.Valid -or $state.Unexpected)) {
-            # Ambiguous/failed scans invalidate pending transitions in this profile.
-            # Do not announce a peer arrival from an ambiguous snapshot.
-            $previousKeyboard = $null
-            $departure = $null
-            $candidate = $null
-            $arrival = $null
-            if ($state.Valid) {
-                $state = [pscustomobject]@{ Valid=$false; Detail='Ambiguous or unexpected receiver device; relay paused' }
-            }
-        }
         if ($state.Valid) {
             $description = "keyboard=$($state.Keyboard), mouse=$($state.Mouse), unexpected=$($state.Unexpected)"
             if ($description -ne $lastState) { Write-Log $description; $lastState=$description }
@@ -407,12 +498,7 @@ try {
             $departure = $null
             if ($Apply) {
                 Write-Log "Sending mouse-only switch command to channel $PeerChannel."
-                if ($Profile -eq 'Bolt') {
-                    # Re-discover immediately; refuse absent/ambiguous exact receiver product.
-                    $result = Invoke-Mx @('-ExactReceiverName','MX Ergo S','-Channel',"$PeerChannel")
-                } else {
-                    $result = Invoke-Mx @('-Channel', "$PeerChannel")
-                }
+                $result = Invoke-Mx @('-Channel', "$PeerChannel")
                 Write-Log ("mxswitch exit={0}: {1}" -f $result.Code,$result.Text)
             } else {
                 Write-Log "WOULD SWITCH mouse to channel $PeerChannel."
