@@ -10,6 +10,7 @@ param(
     [Parameter(ParameterSetName='Run')][string]$MxSwitchPath = (Join-Path $PSScriptRoot 'mxswitch.ps1'),
     [string]$KeyPath = (Join-Path $PSScriptRoot 'LogiKeySync.key'),
     [Parameter(ParameterSetName='Run')][ValidateRange(1024,65535)][int]$Port = 45831,
+    [Parameter(ParameterSetName='Run')][ValidateSet('Bluetooth','Bolt')][string]$Profile = 'Bluetooth',
     [Parameter(ParameterSetName='Run')][switch]$Fast,
     [Parameter(ParameterSetName='Run')][switch]$Apply
 )
@@ -35,6 +36,10 @@ if ($InitKey) {
     Write-Host "Created pairing key: $target"
     Write-Host 'Copy this exact key file privately to the same folder on the other PC. Do not share its contents.'
     return
+}
+
+if ($Profile -eq 'Bolt' -and $Fast) {
+    throw 'Bolt uses receiver presence polling; omit -Fast.'
 }
 
 $PeerChannel = 3 - $LocalChannel
@@ -98,7 +103,49 @@ function Invoke-Mx([string[]]$Arguments) {
     } finally { $ErrorActionPreference = $previous }
 }
 
+function ConvertFrom-BoltProbe {
+    param($Result, [int]$Channel)
+    $bad = [pscustomobject]@{ Valid=$false; Detail='Invalid Bolt probe result' }
+    if ($Result.Code -eq 1 -and $Result.Text -match 'No Logitech device supporting ChangeHost found') {
+        return [pscustomobject]@{ Valid=$true; Keyboard=$false; Mouse=$false; Unexpected=$false }
+    }
+    if ($Result.Code -ne 0) { return $bad }
+    try { $entries = @(ConvertFrom-Json -InputObject $Result.Text -ErrorAction Stop) }
+    catch { return $bad }
+    if ($entries.Count -eq 0) { return $bad }
+
+    $keyboard = 0
+    $mouse = 0
+    $unexpected = $false
+    foreach ($entry in $entries) {
+        # Receiver HID++ root feature discovery is evidence of presence even
+        # when ChangeHost.GetHostInfo does not return hosts/channel.
+        if ($entry.transport -ne 'receiver' -or $entry.device_index -notin (1..6) -or
+            $entry.report_id -notin @(16,17) -or $entry.feature_index -notin (1..254)) {
+            $unexpected = $true
+            continue
+        }
+        if ($null -ne $entry.channel -and $entry.channel -ne $Channel) {
+            $unexpected = $true
+            continue
+        }
+        if ($entry.product -ieq 'MX Keys S' -and ($null -eq $entry.hosts -or $entry.hosts -eq 3)) {
+            $keyboard++
+        } elseif ($entry.product -ieq 'MX Ergo S' -and ($null -eq $entry.hosts -or $entry.hosts -eq 2)) {
+            $mouse++
+        } else {
+            $unexpected = $true
+        }
+    }
+    if ($keyboard -gt 1 -or $mouse -gt 1) { $unexpected = $true }
+    return [pscustomobject]@{ Valid=$true; Keyboard=($keyboard -eq 1); Mouse=($mouse -eq 1); Unexpected=$unexpected }
+}
+
 function Get-DeviceState {
+    if ($Profile -eq 'Bolt') {
+        $probe = Invoke-Mx @('-Info','-All','-NoCache','-Json','-IgnoreConfig')
+        return (ConvertFrom-BoltProbe $probe $LocalChannel)
+    }
     $result = Invoke-Mx @('-Info','-All')
     $entries = [regex]::Matches($result.Text,
         '(?im)^ChangeHost\s*:\s*feature index\s*(0x[0-9a-f]+)\s*\r?\nchannels\s*:\s*(\d+),\s*currently on\s*(\d+)')
@@ -239,7 +286,7 @@ try {
     $used = @{}
     $lastState = ''
     $lastSend = [datetime]::MinValue
-    Write-Log "LogiKeySync channel $LocalChannel <-> $PeerChannel, $LocalIP -> $PeerIP UDP $Port"
+    Write-Log "LogiKeySync profile=$Profile channel $LocalChannel <-> $PeerChannel, $LocalIP -> $PeerIP UDP $Port"
     if ($Apply) { Write-Log 'APPLY: relay active.' } else { Write-Log 'DRY RUN: no devices will be switched.' }
     Write-Log 'Waiting for initial HID++ state (Ctrl+C to stop).'
     if ($Fast) {
@@ -272,6 +319,17 @@ try {
             $state = Get-DeviceState
         }
         $now = [datetime]::UtcNow
+        if ($Profile -eq 'Bolt' -and (-not $state.Valid -or $state.Unexpected)) {
+            # Ambiguous/failed scans invalidate pending transitions in this profile.
+            # Do not announce a peer arrival from an ambiguous snapshot.
+            $previousKeyboard = $null
+            $departure = $null
+            $candidate = $null
+            $arrival = $null
+            if ($state.Valid) {
+                $state = [pscustomobject]@{ Valid=$false; Detail='Ambiguous or unexpected receiver device; relay paused' }
+            }
+        }
         if ($state.Valid) {
             $description = "keyboard=$($state.Keyboard), mouse=$($state.Mouse), unexpected=$($state.Unexpected)"
             if ($description -ne $lastState) { Write-Log $description; $lastState=$description }
@@ -338,7 +396,12 @@ try {
             $departure = $null
             if ($Apply) {
                 Write-Log "Sending mouse-only switch command to channel $PeerChannel."
-                $result = Invoke-Mx @('-Channel', "$PeerChannel")
+                if ($Profile -eq 'Bolt') {
+                    # Re-discover immediately; refuse absent/ambiguous exact receiver product.
+                    $result = Invoke-Mx @('-ExactReceiverName','MX Ergo S','-Channel',"$PeerChannel")
+                } else {
+                    $result = Invoke-Mx @('-Channel', "$PeerChannel")
+                }
                 Write-Log ("mxswitch exit={0}: {1}" -f $result.Code,$result.Text)
             } else {
                 Write-Log "WOULD SWITCH mouse to channel $PeerChannel."
