@@ -45,7 +45,13 @@ if ($Profile -eq 'Bolt' -and $Fast) {
 $PeerChannel = 3 - $LocalChannel
 $WindowSeconds = 15
 $mx = (Resolve-Path -LiteralPath $MxSwitchPath).Path
-$ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# Stay in the same PowerShell edition as the parent. Windows PowerShell
+# and PowerShell 7 may enforce different script policies; do not bypass either.
+$psName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+$ps = Join-Path $PSHOME $psName
+if (-not (Test-Path -LiteralPath $ps -PathType Leaf)) {
+    throw "PowerShell executable for current edition not found: $ps"
+}
 $localAddress = [Net.IPAddress]::Parse($LocalIP)
 $peerAddress = [Net.IPAddress]::Parse($PeerIP)
 
@@ -105,7 +111,11 @@ function Invoke-Mx([string[]]$Arguments) {
 
 function ConvertFrom-BoltProbe {
     param($Result, [int]$Channel)
-    $bad = [pscustomobject]@{ Valid=$false; Detail='Invalid Bolt probe result' }
+    $detail = [string]$Result.Text
+$detail = ($detail -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -First 1)
+if (-not $detail) { $detail = '(no output)' }
+if ($detail.Length -gt 300) { $detail = $detail.Substring(0,300) }
+$bad = [pscustomobject]@{ Valid=$false; Detail=("Bolt probe exit={0}: {1}" -f $Result.Code,$detail) }
     if ($Result.Code -eq 1 -and $Result.Text -match 'No Logitech device supporting ChangeHost found') {
         return [pscustomobject]@{ Valid=$true; Keyboard=$false; Mouse=$false; Unexpected=$false }
     }
@@ -288,6 +298,7 @@ try {
     $lastSend = [datetime]::MinValue
     Write-Log "LogiKeySync profile=$Profile channel $LocalChannel <-> $PeerChannel, $LocalIP -> $PeerIP UDP $Port"
     if ($Apply) { Write-Log 'APPLY: relay active.' } else { Write-Log 'DRY RUN: no devices will be switched.' }
+    Write-Log ("Child PowerShell: {0} ({1})" -f $psName,$PSVersionTable.PSVersion)
     Write-Log 'Waiting for initial HID++ state (Ctrl+C to stop).'
     if ($Fast) {
         $monitor = New-HidMonitor
