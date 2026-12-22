@@ -45,6 +45,12 @@ param(
     [ValidateNotNullOrEmpty()]
     [string[]]$Name,
 
+    # Exact, unique receiver product for an explicit channel switch.
+    [ValidateNotNullOrEmpty()][string]$ExactReceiverName,
+
+    # Use built-in config defaults, ignoring any local name/device filters.
+    [switch]$IgnoreConfig,
+
     # Skip the cached device paths and force a full rescan.
     [switch]$NoCache
 )
@@ -506,6 +512,15 @@ function Get-MxMetadata {
     [pscustomobject]@{ Product = $product; Identity = $identity }
 }
 
+function Select-MxExactReceiver {
+    param($Contexts, [string]$Product)
+    $matches = @($Contexts | Where-Object {
+        $_.DevIdx -in (1..6) -and $_.Iface.Product -ieq $Product
+    })
+    if ($matches.Count -eq 1) { return $matches[0] }
+    return $null
+}
+
 # Every slot is discovered before filtering and ranking the peripherals.
 function Find-MxDevices {
     param([switch]$All, [string[]]$Names)
@@ -667,6 +682,10 @@ if ($modes.Count + [int]$PSBoundParameters.ContainsKey('Channel') -gt 1) {
     exit 2
 }
 
+if ($List -and $ExactReceiverName) {
+    Write-MxError '-ExactReceiverName cannot be combined with -List'
+    exit 2
+}
 if ($List) {
     $found = [Hid]::Enumerate($VID)
     if (-not $found) { 'No Logitech vendor HID collections found.'; exit 1 }
@@ -678,11 +697,24 @@ if ($List) {
     exit 0
 }
 
+if ($ExactReceiverName) {
+    if (-not $PSBoundParameters.ContainsKey('Channel') -or $All -or $Name -or $Config -or $Info -or $Status -or $List -or $Toggle) {
+        Write-MxError '-ExactReceiverName requires explicit -Channel and cannot be combined with -All, -Name, -Config or other modes'
+        exit 2
+    }
+    $IgnoreConfig = $true
+    $NoCache = $true
+}
+if ($IgnoreConfig -and $Config) {
+    Write-MxError '-IgnoreConfig and -Config are mutually exclusive'
+    exit 2
+}
+
 if ($Config -and -not (Test-Path -LiteralPath $Config -PathType Leaf)) {
     Write-MxError "Config file not found: $Config"; exit 2
 }
-$cfg = Get-MxConfig -Path $(if ($Config) { $Config } else { $ConfigFile })
-Write-Verbose "config: $(if ($Config) { $Config } else { $ConfigFile })"
+$cfg = Get-MxConfig -Path $(if ($IgnoreConfig) { '' } elseif ($Config) { $Config } else { $ConfigFile })
+Write-Verbose "config: $(if ($IgnoreConfig) { 'built-in defaults' } elseif ($Config) { $Config } else { $ConfigFile })"
 $problems = @(Test-MxConfig $cfg)
 if ($problems.Count) { Write-MxError ("Invalid config: " + ($problems -join '; ')); exit 2 }
 $wantAll = $All -or $cfg.device -eq 'all'
@@ -702,7 +734,17 @@ if (-not $Toggle -and -not $Info -and -not $Status -and $Channel -notin @(1,2,3)
     Write-MxError 'Channel must be 1, 2 or 3'; exit 2
 }
 
-$found = @(Find-MxDevices -All:$wantAll -Names $nameFilter)
+$found = @(Find-MxDevices -All:($wantAll -or [bool]$ExactReceiverName) -Names $nameFilter)
+if ($ExactReceiverName) {
+    $target = Select-MxExactReceiver $found $ExactReceiverName
+    if ($null -eq $target) {
+        Close-MxDevices $found
+        Write-MxError 'Exact receiver product was absent or ambiguous; no command sent.'
+        exit 1
+    }
+    Close-MxDevices $found -Keep $target.Dev
+    $found = @($target)
+}
 if ($found.Count -eq 0) {
     Write-MxError ('No Logitech device supporting ChangeHost found. Click the mouse ' +
                    'to wake it, then retry. Run with -List to see what enumerated, ' +
