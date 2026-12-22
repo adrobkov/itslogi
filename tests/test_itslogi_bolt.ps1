@@ -9,43 +9,76 @@ function Import-TestFunction([string]$Path,[string]$Name) {
     return [scriptblock]::Create($fn.Extent.Text)
 }
 $root = Split-Path $PSScriptRoot -Parent
-. (Import-TestFunction (Join-Path $root 'windows\LogiKeySync.ps1') 'ConvertFrom-BoltProbe')
+foreach ($name in @('New-BoltState','Set-BoltLink','Test-BoltRecentUp','Test-BoltPending')) {
+    . (Import-TestFunction (Join-Path $root 'windows\LogiKeySync.ps1') $name)
+}
 . (Import-TestFunction (Join-Path $root 'windows\mxswitch.ps1') 'Select-MxExactReceiver')
+. (Import-TestFunction (Join-Path $root 'windows\mxswitch.ps1') 'Find-MxBoltSlot')
 
 function Assert($Condition,[string]$Message) {
     if (-not $Condition) { throw "FAIL: $Message" }
     Write-Host "PASS: $Message"
 }
-$keyboard = [pscustomobject]@{ product='MX Keys S'; transport='receiver'; device_index=1; report_id=17; feature_index=10 }
-$mouse = [pscustomobject]@{ product='MX Ergo S'; transport='receiver'; device_index=2; report_id=17; feature_index=11 }
-function Probe([object[]]$Entries,[int]$Channel=1) {
-    ConvertFrom-BoltProbe ([pscustomobject]@{Code=0;Text=(ConvertTo-Json -InputObject $Entries -Compress)}) $Channel
-}
+$source = New-BoltState
+$peer = New-BoltState
+Assert (-not (Test-BoltPending $source 'fake' 0 8000)) 'startup does not switch'
+Assert (-not (Test-BoltRecentUp $peer 0 8000)) 'startup does not confirm'
+Assert (Set-BoltLink $source $false 100) 'first explicit DOWN accepted without initial probe'
+$nonce = $source.Nonce
+Assert (Test-BoltPending $source $nonce 100 8000) 'fresh departure'
+Assert (-not (Test-BoltPending $source 'wrong' 100 8000)) 'wrong or old nonce refused'
+Assert (-not (Set-BoltLink $source $false 200)) 'duplicate DOWN does not regenerate nonce'
+Assert ($source.Nonce -eq $nonce) 'same challenge'
+Assert (Set-BoltLink $peer $true 250) 'first explicit UP accepted'
+Assert (Test-BoltRecentUp $peer 250 8000) 'fresh peer UP can confirm'
+Assert (-not (Set-BoltLink $peer $true 300)) 'duplicate UP does not extend window'
+Assert (-not (Test-BoltRecentUp $peer 8251 8000)) 'old peer UP cannot confirm'
+Assert (-not (Test-BoltPending $source $nonce 8101 8000)) 'expired departure cannot switch'
+Assert (Set-BoltLink $source $true 500) 'source return'
+Assert (-not (Test-BoltPending $source $nonce 501 8000)) 'source return cancels challenge'
+Assert (Set-BoltLink $source $false 600) 'new departure'
+Assert ($source.Nonce -ne $nonce) 'fresh nonce for new departure'
+Assert (-not (Test-BoltPending $source $nonce 601 8000)) 'previous ACK cannot confirm new departure'
+$source.Nonce=$null
+Assert (-not (Test-BoltPending $source $nonce 602 8000)) 'consumed challenge cannot switch'
+Assert (Set-BoltLink $peer $false 700) 'peer departed'
+Assert (-not (Test-BoltRecentUp $peer 701 8000)) 'peer DOWN cannot confirm'
 
-$s = Probe @($keyboard,$mouse)
-Assert ($s.Valid -and $s.Keyboard -and $s.Mouse -and -not $s.Unexpected) 'both present, missing channel fields'
-$s = Probe @($mouse)
-Assert ($s.Valid -and -not $s.Keyboard -and $s.Mouse -and -not $s.Unexpected) 'source: mouse only'
-$s = Probe @($keyboard) 2
-Assert ($s.Valid -and $s.Keyboard -and -not $s.Mouse -and -not $s.Unexpected) 'destination: keyboard only'
-$s = ConvertFrom-BoltProbe ([pscustomobject]@{Code=1;Text='No Logitech device supporting ChangeHost found'}) 2
-Assert ($s.Valid -and -not $s.Keyboard -and -not $s.Mouse) 'neither present'
-$s = ConvertFrom-BoltProbe ([pscustomobject]@{Code=0;Text='bad json'}) 1
-Assert (-not $s.Valid) 'malformed output'
-$s = Probe @($keyboard,$mouse,$mouse)
-Assert $s.Unexpected 'duplicate exact product'
-$other = [pscustomobject]@{ product='Other mouse'; transport='receiver'; device_index=4; report_id=17; feature_index=8 }
-$s = Probe @($keyboard,$mouse,$other)
-Assert $s.Unexpected 'unknown device'
-$wrongChannel = [pscustomobject]@{ product='MX Ergo S'; transport='receiver'; device_index=3; report_id=17; feature_index=11; hosts=2; channel=2 }
-$s = Probe @($keyboard,$wrongChannel)
-Assert $s.Unexpected 'known wrong channel refuses relay'
-$s = Probe @($keyboard,$wrongChannel) 2
-Assert ($s.Valid -and $s.Mouse -and -not $s.Unexpected) 'known correct channel'
 $exact = [pscustomobject]@{ DevIdx=2; Iface=[pscustomobject]@{ Product='MX Ergo S' } }
 $similar = [pscustomobject]@{ DevIdx=3; Iface=[pscustomobject]@{ Product='MX Ergo S Extra' } }
 $direct = [pscustomobject]@{ DevIdx=255; Iface=[pscustomobject]@{ Product='MX Ergo S' } }
 Assert ([object]::ReferenceEquals((Select-MxExactReceiver @($exact,$similar,$direct) 'MX Ergo S'),$exact)) 'select exact receiver only'
 Assert ($null -eq (Select-MxExactReceiver @($similar,$direct) 'MX Ergo S')) 'no exact receiver'
 Assert ($null -eq (Select-MxExactReceiver @($exact,$exact) 'MX Ergo S')) 'ambiguous exact receiver'
+
+# Targeted slot discovery is isolated from hardware using mocks.
+$script:ifaces = @([pscustomobject]@{Pid=0xC548;UsagePage=0xFF00;Usage=2;InLen=20;OutLen=20;Path='mock'})
+$script:mockName='MX Ergo S'
+$script:opened=$null
+$script:visited=$null
+function Get-MxInterfaces { $script:ifaces }
+function Open-MxDevice($iface) {
+    $dev=[pscustomobject]@{Closed=$false}
+    $dev | Add-Member ScriptMethod Close { $this.Closed=$true }
+    $script:opened=$dev
+    return $dev
+}
+function Resolve-MxFeature($dev,$report,$slot,$feature) {
+    $script:visited=@($report,$slot,$feature)
+    return 11
+}
+function Get-MxMetadata($dev,$iface,$report,$slot) {
+    [pscustomobject]@{Product=$script:mockName}
+}
+$target=Find-MxBoltSlot -Slot 3 -Product 'MX Ergo S'
+Assert ($target.DevIdx -eq 3 -and $target.FeatureIdx -eq 11) 'targeted mouse slot and live feature'
+Assert ($script:visited[0] -eq 17 -and $script:visited[1] -eq 3 -and $script:visited[2] -eq 0x1814) 'only specified slot is queried'
+$target.Dev.Close()
+$script:mockName='MX Keys S'
+Assert ($null -eq (Find-MxBoltSlot -Slot 3 -Product 'MX Ergo S')) 'wrong product refused'
+Assert $script:opened.Closed 'wrong product closes handle'
+$script:ifaces=@($script:ifaces[0],$script:ifaces[0])
+$script:opened=$null
+Assert ($null -eq (Find-MxBoltSlot -Slot 3 -Product 'MX Ergo S')) 'ambiguous receiver refused'
+Assert ($null -eq $script:opened) 'ambiguous receiver not opened'
 Write-Host 'All Bolt unit checks passed.'
