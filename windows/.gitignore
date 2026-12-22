@@ -1,0 +1,4 @@
+*.key
+*.local.ini
+*.local.json
+*.local.conf
