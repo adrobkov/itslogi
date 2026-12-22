@@ -55,7 +55,10 @@ param(
     [switch]$IgnoreConfig,
 
     # Skip the cached device paths and force a full rescan.
-    [switch]$NoCache
+    [switch]$NoCache,
+
+    # Import the native transport and functions without running the CLI.
+    [switch]$Library
 )
 
 $ErrorActionPreference = 'Stop'
@@ -163,7 +166,7 @@ function Format-MxHex {
 
 # Device enumeration and the C# helper are only needed when the script actually
 # runs; keeping them behind this guard lets tests dot-source the pure helpers.
-if (-not $env:MXSWITCH_TEST) {
+if (-not $env:MXSWITCH_TEST -and -not ('Hid' -as [type])) {
 
 Add-Type -TypeDefinition @'
 using System;
@@ -484,7 +487,7 @@ function Close-MxDevices {
 }
 
 function Get-MxMetadata {
-    param($Dev, $Iface, [int]$ReportId, [int]$DevIdx)
+    param($Dev, $Iface, [int]$ReportId, [int]$DevIdx, [switch]$ProductOnly)
     $product = Resolve-MxProduct $Iface.Product $Iface.Pid
     $identity = ($Iface.Path.ToLowerInvariant() -replace '&col[0-9a-f]{2}', '') + ":$DevIdx"
     if ($DevIdx -ne 255) {
@@ -505,6 +508,7 @@ function Get-MxMetadata {
             }
         }
     }
+    if ($ProductOnly) { return [pscustomobject]@{ Product = $product; Identity = $identity } }
     $idx = Resolve-MxFeature $Dev $ReportId $DevIdx 0x0003
     if ($idx) {
         $r = Invoke-HidppCall $Dev $ReportId $DevIdx $idx 0
@@ -540,7 +544,7 @@ function Find-MxBoltSlot {
         $idx = Resolve-MxFeature $dev 0x11 $Slot 0x1814
         if (-not $idx) { $idx = Resolve-MxFeature $dev 0x11 $Slot 0x1814 }
         if (-not $idx) { return }
-        $metadata = Get-MxMetadata $dev $iface 0x11 $Slot
+        $metadata = Get-MxMetadata $dev $iface 0x11 $Slot -ProductOnly
         if ($metadata.Product -ine $Product) { return }
         $deviceIface = [pscustomobject]@{
             Path=$iface.Path; Product=$metadata.Product; Pid=$iface.Pid
@@ -684,6 +688,20 @@ function Show-MxHuman {
 # Main
 # ---------------------------------------------------------------------------
 
+# The verified target is already on this receiver. Submit one explicit
+# ChangeHost frame and let the caller retain the handle until link DOWN.
+# This intentionally does not claim delivery, re-query GetHostInfo, or retry.
+function Send-MxBoltChangeHost {
+    param($Context, [ValidateSet(1,2)][int]$TargetChannel)
+    if ($null -eq $Context -or $Context.ReportId -ne 0x11 -or
+        $Context.DevIdx -notin (1..6) -or $Context.FeatureIdx -notin (1..254) -or
+        $Context.Iface.Pid -ne 0xC548 -or $Context.Iface.Product -ine 'MX Ergo S') {
+        throw 'Not a verified Bolt MX Ergo S target.'
+    }
+    $frame = New-HidppFrame $Context.ReportId $Context.DevIdx $Context.FeatureIdx 1 ([byte[]]@($TargetChannel - 1))
+    return $Context.Dev.Write($frame)
+}
+
 function Invoke-Switch {
     param($Ctx, [int]$TargetChannel, [int]$Attempts = 4)
 
@@ -705,7 +723,7 @@ function Invoke-Switch {
 }
 
 
-if (-not $env:MXSWITCH_TEST) {
+if (-not $env:MXSWITCH_TEST -and -not $Library) {
 
 $modes = @(@($Info, $Status, $List, $Toggle) | Where-Object { $_ })
 if ($modes.Count + [int]$PSBoundParameters.ContainsKey('Channel') -gt 1) {
