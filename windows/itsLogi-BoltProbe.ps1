@@ -9,11 +9,12 @@
 param(
     [ValidateRange(1,300)][int]$Seconds = 90,
     [ValidateRange(1,65535)][int]$ReceiverPid = 0xC548,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [switch]$LoadOnly
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not ('ItsLogiBoltListener' -as [type])) {
+if (-not ('ItsLogiBoltListenerV2' -as [type])) {
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -22,7 +23,7 @@ using Microsoft.Win32.SafeHandles;
 using System.IO;
 using System.Threading.Tasks;
 
-public sealed class ItsLogiBoltListener : IDisposable {
+public sealed class ItsLogiBoltListenerV2 : IDisposable {
     const int  DIGCF_PRESENT = 0x02, DIGCF_DEVICEINTERFACE = 0x10;
     const uint GENERIC_READ = 0x80000000;
     const uint FILE_SHARE_RW = 0x03, OPEN_EXISTING = 3, FILE_FLAG_OVERLAPPED = 0x40000000;
@@ -129,8 +130,9 @@ public sealed class ItsLogiBoltListener : IDisposable {
     private byte[] buffer;
     private Task<int> pending;
     public long Reports { get; private set; }
+    public bool Pending { get { return pending != null && pending.IsCompleted; } }
 
-    public ItsLogiBoltListener(Iface iface) {
+    public ItsLogiBoltListenerV2(Iface iface) {
         handle = CreateFileW(iface.Path, GENERIC_READ, FILE_SHARE_RW,
                             IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
         if (handle.IsInvalid) {
@@ -195,6 +197,7 @@ public sealed class ItsLogiBoltListener : IDisposable {
 }
 '@
 }
+if ($LoadOnly) { return }
 if ($SelfTest) {
     $cases = @(
         @{ bytes = [byte[]](0x11,1,0x41,0x10,0x01); expected = 'link=UP' }
@@ -207,7 +210,7 @@ if ($SelfTest) {
         @{ bytes = [byte[]](0x11,1,0x41); expected = $null }
     )
     foreach ($case in $cases) {
-        $actual = [ItsLogiBoltListener]::Describe($case.bytes, $case.bytes.Length)
+        $actual = [ItsLogiBoltListenerV2]::Describe($case.bytes, $case.bytes.Length)
         if ($null -eq $case.expected) {
             if ($null -ne $actual) { throw 'Unexpected report classification.' }
         } elseif ($actual -notlike ('*' + $case.expected)) {
@@ -225,13 +228,13 @@ function Write-ProbeLine([string]$Message) {
 $readers = @()
 $number = 0
 try {
-    $interfaces = @([ItsLogiBoltListener]::Enumerate(0x046D, [uint16]$ReceiverPid))
+    $interfaces = @([ItsLogiBoltListenerV2]::Enumerate(0x046D, [uint16]$ReceiverPid))
     Write-ProbeLine ('PASSIVE Bolt probe PID=0x{0:X4}; {1} candidate input collections.' -f $ReceiverPid, $interfaces.Count)
     foreach ($iface in $interfaces) {
         $number++
         $description = 'collection={0} usagePage=0x{1:X4} usage=0x{2:X4} inputLen={3}' -f $number, $iface.UsagePage, $iface.Usage, $iface.InLen
         try {
-            $reader = [ItsLogiBoltListener]::new($iface)
+            $reader = [ItsLogiBoltListenerV2]::new($iface)
             $readers += [pscustomobject]@{ Number = $number; Reader = $reader; Failed = $false; Events = 0 }
             Write-ProbeLine "$description OPEN"
         } catch {
