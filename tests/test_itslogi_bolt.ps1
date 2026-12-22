@@ -14,6 +14,11 @@ foreach ($name in @('New-BoltState','Set-BoltLink','Test-BoltRecentUp','Test-Bol
 }
 . (Import-TestFunction (Join-Path $root 'windows\mxswitch.ps1') 'Select-MxExactReceiver')
 . (Import-TestFunction (Join-Path $root 'windows\mxswitch.ps1') 'Find-MxBoltSlot')
+. (Import-TestFunction (Join-Path $root 'windows\mxswitch.ps1') 'New-HidppFrame')
+. (Import-TestFunction (Join-Path $root 'windows\mxswitch.ps1') 'Send-MxBoltChangeHost')
+$FRAME_LEN=@{}
+$FRAME_LEN[[int]0x11]=20
+$SW_ID=0x0A
 
 function Assert($Condition,[string]$Message) {
     if (-not $Condition) { throw "FAIL: $Message" }
@@ -58,8 +63,9 @@ $script:opened=$null
 $script:visited=$null
 function Get-MxInterfaces { $script:ifaces }
 function Open-MxDevice($iface) {
-    $dev=[pscustomobject]@{Closed=$false}
+    $dev=[pscustomobject]@{Closed=$false; Frame=$null}
     $dev | Add-Member ScriptMethod Close { $this.Closed=$true }
+    $dev | Add-Member ScriptMethod Write { param([byte[]]$bytes) $this.Frame=$bytes; return $true }
     $script:opened=$dev
     return $dev
 }
@@ -67,12 +73,19 @@ function Resolve-MxFeature($dev,$report,$slot,$feature) {
     $script:visited=@($report,$slot,$feature)
     return 11
 }
-function Get-MxMetadata($dev,$iface,$report,$slot) {
+function Get-MxMetadata($dev,$iface,$report,$slot,[switch]$ProductOnly) {
     [pscustomobject]@{Product=$script:mockName}
 }
 $target=Find-MxBoltSlot -Slot 3 -Product 'MX Ergo S'
 Assert ($target.DevIdx -eq 3 -and $target.FeatureIdx -eq 11) 'targeted mouse slot and live feature'
 Assert ($script:visited[0] -eq 17 -and $script:visited[1] -eq 3 -and $script:visited[2] -eq 0x1814) 'only specified slot is queried'
+Assert (Send-MxBoltChangeHost $target 2) 'direct mouse write accepted by mock driver'
+$frame=$target.Dev.Frame
+Assert ($frame.Count -eq 20 -and $frame[0] -eq 0x11 -and $frame[1] -eq 3 -and $frame[2] -eq 11 -and $frame[3] -eq 0x1A -and $frame[4] -eq 1) 'exact mouse ChangeHost channel 2 frame'
+$target.Iface.Product='MX Keys S'
+$refused=$false
+try { $null=Send-MxBoltChangeHost $target 1 } catch { $refused=$true }
+Assert $refused 'direct command refuses a non-mouse context'
 $target.Dev.Close()
 $script:mockName='MX Keys S'
 Assert ($null -eq (Find-MxBoltSlot -Slot 3 -Product 'MX Ergo S')) 'wrong product refused'
