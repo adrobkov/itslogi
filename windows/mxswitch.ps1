@@ -48,6 +48,9 @@ param(
     # Exact, unique receiver product for an explicit channel switch.
     [ValidateNotNullOrEmpty()][string]$ExactReceiverName,
 
+    # Target a known slot on the only Bolt receiver, with exact product validation.
+    [ValidateRange(1,6)][int]$BoltSlot,
+
     # Use built-in config defaults, ignoring any local name/device filters.
     [switch]$IgnoreConfig,
 
@@ -521,6 +524,34 @@ function Select-MxExactReceiver {
     return $null
 }
 
+# A single known Bolt slot avoids probing every inactive host/slot. A live
+# ChangeHost lookup and exact product check are still required before use.
+function Find-MxBoltSlot {
+    param([int]$Slot, [string]$Product)
+    $ifaces = @(Get-MxInterfaces | Where-Object {
+        $_.Pid -eq 0xC548 -and $_.UsagePage -eq 0xFF00 -and
+        $_.Usage -eq 2 -and $_.InLen -eq 20 -and $_.OutLen -eq 20
+    })
+    if ($ifaces.Count -ne 1) { return }
+    $iface = $ifaces[0]
+    $dev = Open-MxDevice $iface
+    $keep = $false
+    try {
+        $idx = Resolve-MxFeature $dev 0x11 $Slot 0x1814
+        if (-not $idx) { $idx = Resolve-MxFeature $dev 0x11 $Slot 0x1814 }
+        if (-not $idx) { return }
+        $metadata = Get-MxMetadata $dev $iface 0x11 $Slot
+        if ($metadata.Product -ine $Product) { return }
+        $deviceIface = [pscustomobject]@{
+            Path=$iface.Path; Product=$metadata.Product; Pid=$iface.Pid
+            UsagePage=0; Usage=0; InLen=$iface.InLen; OutLen=$iface.OutLen
+        }
+        $keep = $true
+        return [pscustomobject]@{ Dev=$dev; ReportId=0x11; DevIdx=$Slot
+            FeatureIdx=$idx; Iface=$deviceIface }
+    } finally { if (-not $keep) { $dev.Close() } }
+}
+
 # Every slot is discovered before filtering and ranking the peripherals.
 function Find-MxDevices {
     param([switch]$All, [string[]]$Names)
@@ -682,6 +713,10 @@ if ($modes.Count + [int]$PSBoundParameters.ContainsKey('Channel') -gt 1) {
     exit 2
 }
 
+if ($BoltSlot -and -not $ExactReceiverName) {
+    Write-MxError '-BoltSlot requires -ExactReceiverName and explicit -Channel'
+    exit 2
+}
 if ($List -and $ExactReceiverName) {
     Write-MxError '-ExactReceiverName cannot be combined with -List'
     exit 2
@@ -734,7 +769,10 @@ if (-not $Toggle -and -not $Info -and -not $Status -and $Channel -notin @(1,2,3)
     Write-MxError 'Channel must be 1, 2 or 3'; exit 2
 }
 
-$found = @(Find-MxDevices -All:($wantAll -or [bool]$ExactReceiverName) -Names $nameFilter)
+$found = if ($BoltSlot) { @(Find-MxBoltSlot -Slot $BoltSlot -Product $ExactReceiverName) } else {
+    @(Find-MxDevices -All:($wantAll -or [bool]$ExactReceiverName) -Names $nameFilter)
+}
+$found = @($found | Where-Object { $null -ne $_ })
 if ($ExactReceiverName) {
     $target = Select-MxExactReceiver $found $ExactReceiverName
     if ($null -eq $target) {
