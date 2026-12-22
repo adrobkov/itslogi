@@ -283,12 +283,21 @@ function Send-BoltPacket($Socket, $Endpoint, [string]$Kind, [string]$Nonce) {
 function Invoke-BoltRelay {
     $listener = $null
     $socket = $null
+    $prepared = $null
+    $preparedFor = $null
+    $sent = $null
+    $mouseLink = $null
     try {
         $probePath = Join-Path $PSScriptRoot 'itsLogi-BoltProbe.ps1'
         if (-not (Test-Path -LiteralPath $probePath -PathType Leaf)) {
             throw 'Missing itsLogi-BoltProbe.ps1; update all three scripts together.'
         }
         & $probePath -LoadOnly
+        if ($Apply) {
+            # Load once in the current process. No PowerShell process creation
+            # or C# compilation during a handoff. Library mode sends nothing.
+            . $mx -Library
+        }
         $ifaces = @([ItsLogiBoltListenerV2]::Enumerate(0x046D,0xC548) | Where-Object {
             $_.UsagePage -eq 0xFF00 -and $_.Usage -eq 1 -and $_.InLen -eq 7
         })
@@ -302,7 +311,7 @@ function Invoke-BoltRelay {
         $confirmed = $null
         Write-Log "LogiKeySync profile=Bolt channel $LocalChannel <-> $PeerChannel, $LocalIP -> $PeerIP UDP $Port"
         if ($Apply) { Write-Log 'APPLY: relay active.' } else { Write-Log 'DRY RUN: no devices will be switched.' }
-        Write-Log "READY: Bolt link notifications; keyboard slot=$KeyboardSlot, mouse slot=$MouseSlot. No polling; initial state unknown (Ctrl+C to stop)."
+        Write-Log "READY: Bolt link notifications; keyboard slot=$KeyboardSlot, mouse slot=$MouseSlot. No polling; in-process dispatch (Ctrl+C to stop)."
 
         while ($true) {
             # Drain available reports before considering any network command.
@@ -314,8 +323,28 @@ function Invoke-BoltRelay {
                     }
                 }
                 if ($line -match '^report=0x10 slot=(\d+) sub=0x41 protocol=Bolt flags=0x[0-9A-F]{2} link=(UP|DOWN)$') {
-                    if ([int]$Matches[1] -ne $KeyboardSlot) { continue }
+                    $slot = [int]$Matches[1]
                     $up = $Matches[2] -eq 'UP'
+                    if ($slot -eq $MouseSlot) {
+                        if ($null -eq $mouseLink -or $mouseLink -ne $up) {
+                            $mouseLink = $up
+                            $link = if ($up) { 'UP' } else { 'DOWN' }
+                            if ($up -and $state.Keyboard -eq $true -and $null -ne $state.UpAt) {
+                                $lag = $timer.ElapsedMilliseconds - $state.UpAt
+                                Write-Log "Bolt mouse link=UP (+$lag ms after local keyboard UP)."
+                            } else {
+                                Write-Log "Bolt mouse link=$link"
+                            }
+                        }
+                        if (-not $up -and $null -ne $sent) {
+                            $after = $timer.ElapsedMilliseconds - $sent.At
+                            Write-Log "Mouse departure confirmed by Bolt (+$after ms after command)."
+                            $sent.Target.Dev.Close()
+                            $sent = $null
+                        }
+                        continue
+                    }
+                    if ($slot -ne $KeyboardSlot) { continue }
                     if (Set-BoltLink $state $up $timer.ElapsedMilliseconds) {
                         $confirmed = $null
                         if ($up) {
@@ -333,10 +362,19 @@ function Invoke-BoltRelay {
                 Write-Log 'Departure expired without peer confirmation; no switch.'
                 $state.Nonce=$null; $confirmed=$null
             }
+            if ($null -ne $prepared -and ($preparedFor -cne $state.Nonce -or $mouseLink -eq $false)) {
+                $prepared.Dev.Close()
+                $prepared=$null; $preparedFor=$null
+            }
+            if ($null -ne $sent -and ($now-$sent.At) -gt 2500) {
+                Write-Log 'Mouse DOWN not observed within 2500 ms; no automatic retry.'
+                $sent.Target.Dev.Close()
+                $sent=$null
+            }
             if ($state.Nonce -and $now -ge $state.NextRequestAt) {
                 try { Send-BoltPacket $socket $peerEp 'REQ' $state.Nonce }
                 catch { Write-Log "Peer send failed: $($_.Exception.Message)" }
-                $state.NextRequestAt=$now+200
+                $state.NextRequestAt=$now+50
             }
 
             for ($n=0; $n -lt 64 -and $socket.Available -gt 0; $n++) {
@@ -361,19 +399,60 @@ function Invoke-BoltRelay {
             $now=$timer.ElapsedMilliseconds
             if ($confirmed -and -not $listener.Pending -and (Test-BoltPending $state $confirmed $now $window)) {
                 $elapsed=$now-$state.DownAt
-                $state.Nonce=$null; $confirmed=$null
-                Write-Log "Authenticated peer keyboard confirmation (local departure +$elapsed ms)."
-                if ($Apply) {
-                    Write-Log "Sending mouse-only switch command to channel $PeerChannel (Bolt slot $MouseSlot)."
-                    $result=Invoke-Mx @('-ExactReceiverName','MX Ergo S','-BoltSlot',"$MouseSlot",'-Channel',"$PeerChannel")
-                    Write-Log ("mxswitch exit={0}: {1}" -f $result.Code,$result.Text)
-                } else {
+                if (-not $Apply) {
+                    Write-Log "Authenticated peer keyboard confirmation (local departure +$elapsed ms)."
+                    $state.Nonce=$null; $confirmed=$null
                     Write-Log "WOULD SWITCH mouse to channel $PeerChannel (Bolt slot $MouseSlot; no hardware command)."
+                } elseif ($mouseLink -eq $false -or $null -ne $sent) {
+                    Write-Log 'Mouse is not locally linked or a command is still awaiting confirmation; no switch.'
+                    $state.Nonce=$null; $confirmed=$null
+                } else {
+                    if ($null -eq $prepared) {
+                        Write-Log "Authenticated peer keyboard confirmation (local departure +$elapsed ms)."
+                        $prepStart=$timer.ElapsedMilliseconds
+                        try { $prepared=Find-MxBoltSlot -Slot $MouseSlot -Product 'MX Ergo S' }
+                        catch { Write-Log "Mouse target verification failed: $($_.Exception.Message)" }
+                        $prepMs=$timer.ElapsedMilliseconds-$prepStart
+                        if ($null -eq $prepared) {
+                            Write-Log "No verified local mouse after $prepMs ms; no switch."
+                            $state.Nonce=$null; $confirmed=$null
+                        } else {
+                            $preparedFor=$confirmed
+                            Write-Log "Verified Bolt mouse slot $MouseSlot in $prepMs ms."
+                        }
+                    }
+                    # Verification may have taken time. Do not send if a queued
+                    # event needs processing or this exact departure expired.
+                    $now=$timer.ElapsedMilliseconds
+                    if ($null -ne $prepared -and -not $listener.Pending -and
+                        (Test-BoltPending $state $preparedFor $now $window)) {
+                        $dispatchMs=$now-$state.DownAt
+                        $state.Nonce=$null; $confirmed=$null
+                        $writeStart=$timer.ElapsedMilliseconds
+                        try {
+                            if (Send-MxBoltChangeHost $prepared $PeerChannel) {
+                                $writeMs=$timer.ElapsedMilliseconds-$writeStart
+                                # Keeping the device handle alive prevents a
+                                # report still in flight from being lost.
+                                $sent=[pscustomobject]@{Target=$prepared;At=$writeStart}
+                                $prepared=$null; $preparedFor=$null
+                                Write-Log "Mouse command accepted: dispatch +$dispatchMs ms after keyboard DOWN; write $writeMs ms; waiting for mouse link=DOWN."
+                            } else {
+                                Write-Log 'Mouse command rejected by HID driver; no automatic retry.'
+                            }
+                        } catch { Write-Log "Mouse command failed: $($_.Exception.Message)" }
+                        if ($null -ne $prepared) {
+                            $prepared.Dev.Close()
+                            $prepared=$null; $preparedFor=$null
+                        }
+                    }
                 }
             }
-            Start-Sleep -Milliseconds 20
+            Start-Sleep -Milliseconds 10
         }
     } finally {
+        if ($null -ne $prepared) { try { $prepared.Dev.Close() } catch {} }
+        if ($null -ne $sent) { try { $sent.Target.Dev.Close() } catch {} }
         if ($null -ne $listener) { try { $listener.Dispose() } catch {} }
         if ($null -ne $socket) { $socket.Dispose() }
         if ($null -ne $key) { [Array]::Clear($key,0,$key.Length) }
