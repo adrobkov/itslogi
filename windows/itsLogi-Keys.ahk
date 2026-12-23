@@ -48,7 +48,6 @@ if bindings.Length = 0
 
 ParseBindings(data) {
     result := []
-    seen := Map()
     inBindings := false
     for lineNumber, rawLine in StrSplit(data, "`n", "`r") {
         line := Trim(rawLine)
@@ -66,10 +65,11 @@ ParseBindings(data) {
         equals := InStr(line, "=")
         if !equals
             throw Error("Line " lineNumber ": expected key=action|value.")
-        keyName := CanonicalKey(Trim(SubStr(line, 1, equals - 1)), lineNumber)
-        token := StrLower(keyName)
-        if seen.Has(token)
-            throw Error("Line " lineNumber ": duplicate binding for " keyName ".")
+        pattern := CanonicalKey(Trim(SubStr(line, 1, equals - 1)), lineNumber)
+        for previous in result {
+            if KeyPatternsOverlap(pattern, previous.pattern)
+                throw Error("Line " lineNumber ": duplicate or overlapping binding for " pattern.key ".")
+        }
 
         ; Split only on the first = and |. Text can contain the rest literally.
         value := SubStr(LTrim(rawLine), InStr(LTrim(rawLine), "=") + 1)
@@ -84,8 +84,7 @@ ParseBindings(data) {
             throw Error("Line " lineNumber ": action value is empty.")
         if kind != "text"
             payload := Trim(payload)
-        seen[token] := true
-        result.Push({key: keyName, kind: kind, payload: payload})
+        result.Push({key: pattern.key, pattern: pattern, kind: kind, payload: payload})
     }
     if !inBindings
         throw Error("Missing [bindings] section.")
@@ -93,26 +92,54 @@ ParseBindings(data) {
 }
 
 CanonicalKey(input, lineNumber) {
-    ; This first version intentionally supports only the measured special
-    ; keys, F1-F12 and the observed OS shortcuts, not arbitrary alphanumeric
-    ; standalone keys, wildcards, key-up handlers or itsLayout remappings.
-    if !RegExMatch(input, "i)^([\^!+#]*)(F(?:[1-9]|1[0-2])|Launch_App2|Media_Prev|Media_Play_Pause|Media_Next|Volume_Mute|Volume_Down|Volume_Up|Space|s|p)$", &m)
+    ; Optional < or > before each modifier distinguishes its left/right sides.
+    ; Other prefixes (wildcards, tilde, key-up, custom combinations) are excluded.
+    if !RegExMatch(input, "i)^((?:[<>]?[\^!+#])*)(F(?:[1-9]|1[0-2])|Launch_App2|Media_Prev|Media_Play_Pause|Media_Next|Volume_Mute|Volume_Down|Volume_Up|Space|s|p)$", &m)
         throw Error("Line " lineNumber ": unsupported key or modifier.")
+    sides := Map()
+    pos := 1
+    while pos <= StrLen(m[1]) {
+        side := ""
+        symbol := SubStr(m[1], pos, 1)
+        if symbol = "<" || symbol = ">" {
+            side := symbol
+            pos += 1
+            symbol := SubStr(m[1], pos, 1)
+        }
+        if sides.Has(symbol)
+            throw Error("Line " lineNumber ": repeated modifier.")
+        sides[symbol] := side
+        pos += 1
+    }
     modifiers := ""
     for symbol in StrSplit("^!+#") {
-        if InStr(m[1], symbol)
-            modifiers .= symbol
+        if sides.Has(symbol)
+            modifiers .= sides[symbol] symbol
     }
-    if StrLen(modifiers) != StrLen(m[1])
-        throw Error("Line " lineNumber ": repeated modifier.")
-    base := StrLower(m[2])
-    if base = "s" && !(InStr(modifiers, "+") && InStr(modifiers, "#"))
+    keyId := StrLower(m[2])
+    if keyId = "s" && !(sides.Has("+") && sides.Has("#"))
         throw Error("Line " lineNumber ": screenshot requires Win+Shift+S.")
-    if base = "space" && modifiers != "^!+#"
+    if keyId = "space" && sides.Count != 4
         throw Error("Line " lineNumber ": emoji shortcut requires all four modifiers.")
-    if base = "p" && !InStr(modifiers, "#")
+    if keyId = "p" && !sides.Has("#")
         throw Error("Line " lineNumber ": project shortcut requires Win+P.")
-    return modifiers m[2]
+    return {key: modifiers m[2], keyId: keyId, sides: sides}
+}
+
+KeyPatternsOverlap(a, b) {
+    ; A generic modifier matches either side. Reject configurations where two
+    ; actions could match the same base key and modifier pattern. Left and
+    ; right alternatives are valid for ordinary one-sided modifier presses.
+    if a.keyId != b.keyId || a.sides.Count != b.sides.Count
+        return false
+    for symbol, side in a.sides {
+        if !b.sides.Has(symbol)
+            return false
+        otherSide := b.sides[symbol]
+        if side != "" && otherSide != "" && side != otherSide
+            return false
+    }
+    return true
 }
 
 RegisterBindings(bindings) {
@@ -187,11 +214,17 @@ TestParser() {
     entries := ParseBindings("[bindings]`n^Launch_App2=tip|test`n+^F1=text|  a=b|c")
     if entries.Length != 2 || entries[2].key != "^+F1" || entries[2].payload != "  a=b|c"
         throw Error("Valid config or literal text preservation failed.")
+    sided := ParseBindings("[bindings]`n<^Launch_App2=tip|left`n>^Launch_App2=tip|right`n+>^F2=tip|right+shift")
+    if sided.Length != 3 || sided[3].key != ">^+F2"
+        throw Error("Left/right modifier parsing failed.")
     if ParseBindings("[bindings]`n; disabled").Length != 0
         throw Error("Empty bindings must be allowed.")
     invalid := [
         "[bindings]`n^+F1=tip|a`n+^f1=tip|b",
         "[bindings]`n^^F1=tip|a",
+        "[bindings]`n<^>^F1=tip|a",
+        "[bindings]`n^Launch_App2=tip|a`n<^Launch_App2=tip|b",
+        "[bindings]`n<^+F1=tip|a`n^<+F1=tip|b",
         "[bindings]`ns=tip|a",
         "[bindings]`nSpace=tip|a",
         "[bindings]`nF1=invalid|a",
