@@ -9,7 +9,7 @@ function Import-TestFunction([string]$Path,[string]$Name) {
     return [scriptblock]::Create($fn.Extent.Text)
 }
 $root = Split-Path $PSScriptRoot -Parent
-foreach ($name in @('New-BoltState','Set-BoltLink','Test-BoltRecentUp','Test-BoltPending')) {
+foreach ($name in @('New-BoltState','Set-BoltLink','Test-BoltRecentUp','Test-BoltPending','Test-BoltProbeDue','Test-BoltMouseChannel')) {
     . (Import-TestFunction (Join-Path $root 'windows\LogiKeySync.ps1') $name)
 }
 . (Import-TestFunction (Join-Path $root 'windows\mxswitch.ps1') 'Select-MxExactReceiver')
@@ -49,6 +49,29 @@ Assert (-not (Test-BoltPending $source $nonce 602 8000)) 'consumed challenge can
 Assert (Set-BoltLink $peer $false 700) 'peer departed'
 Assert (-not (Test-BoltRecentUp $peer 701 8000)) 'peer DOWN cannot confirm'
 
+# A failed mouse verification must leave the original challenge valid. A retry
+# may only run for that same fresh, confirmed nonce and not while events or a
+# prior command need processing.
+$recover = New-BoltState
+$null = Set-BoltLink $recover $false 100
+$recoveryNonce = $recover.Nonce
+Assert (Test-BoltProbeDue $recover $recoveryNonce 400 8000 0 $false $false) 'first verified peer departure can probe immediately'
+Assert (-not (Test-BoltProbeDue $recover $recoveryNonce 1050 8000 1100 $false $false)) 'retry waits for backoff'
+Assert (Test-BoltProbeDue $recover $recoveryNonce 1100 8000 1100 $false $false) 'retry due after backoff'
+Assert (Test-BoltProbeDue $recover $recoveryNonce 7900 8000 1100 $false $false) 'asleep device can recover within original window'
+Assert (-not (Test-BoltProbeDue $recover $recoveryNonce 8101 8000 1100 $false $false)) 'retry cannot extend departure window'
+Assert (-not (Test-BoltProbeDue $recover 'other-nonce' 1100 8000 1100 $false $false)) 'retry requires same challenge'
+Assert (-not (Test-BoltProbeDue $recover $recoveryNonce 1100 8000 1100 $true $false)) 'pending command blocks additional probes'
+Assert (-not (Test-BoltProbeDue $recover $recoveryNonce 1100 8000 1100 $false $true)) 'queued link event blocks probe'
+$null = Set-BoltLink $recover $true 1200
+Assert (-not (Test-BoltProbeDue $recover $recoveryNonce 1201 8000 1100 $false $false)) 'keyboard return cancels recovery'
+$null = Set-BoltLink $recover $false 1300
+Assert (-not (Test-BoltProbeDue $recover $recoveryNonce 1301 8000 0 $false $false)) 'new departure refuses old confirmation'
+$recoveryNonce=$recover.Nonce
+$recover.Nonce=$null
+Assert (-not (Test-BoltProbeDue $recover $recoveryNonce 1302 8000 0 $false $false)) 'consumed challenge cannot send again'
+
+
 $exact = [pscustomobject]@{ DevIdx=2; Iface=[pscustomobject]@{ Product='MX Ergo S' } }
 $similar = [pscustomobject]@{ DevIdx=3; Iface=[pscustomobject]@{ Product='MX Ergo S Extra' } }
 $direct = [pscustomobject]@{ DevIdx=255; Iface=[pscustomobject]@{ Product='MX Ergo S' } }
@@ -79,6 +102,22 @@ function Get-MxMetadata($dev,$iface,$report,$slot,[switch]$ProductOnly) {
 $target=Find-MxBoltSlot -Slot 3 -Product 'MX Ergo S'
 Assert ($target.DevIdx -eq 3 -and $target.FeatureIdx -eq 11) 'targeted mouse slot and live feature'
 Assert ($script:visited[0] -eq 17 -and $script:visited[1] -eq 3 -and $script:visited[2] -eq 0x1814) 'only specified slot is queried'
+
+# A stale DOWN/unknown flag can only be overridden by a fresh validated
+# GetHostInfo reply for the expected local channel.
+$script:hostReply = [byte[]]@(0x11,3,11,0x0A,2,1)
+function Invoke-HidppCall($Dev,$ReportId,$DevIdx,$FeatureIdx,$Function,$Params,$TimeoutMs) {
+    $script:hostProbe=@($ReportId,$DevIdx,$FeatureIdx,$Function,$TimeoutMs)
+    return $script:hostReply
+}
+Assert (Test-BoltMouseChannel $target 2) 'live host info confirms local channel 2'
+Assert ($script:hostProbe[0] -eq 17 -and $script:hostProbe[1] -eq 3 -and $script:hostProbe[2] -eq 11 -and $script:hostProbe[3] -eq 0) 'channel verification uses exact target and read-only function'
+Assert (-not (Test-BoltMouseChannel $target 1)) 'wrong active channel refused'
+$script:hostReply = [byte[]]@(0x11,3,11,0x0A,2)
+Assert (-not (Test-BoltMouseChannel $target 2)) 'truncated host reply refused'
+$script:hostReply = $null
+Assert (-not (Test-BoltMouseChannel $target 2)) 'sleeping or absent mouse without response refused'
+
 Assert (Send-MxBoltChangeHost $target 2) 'direct mouse write accepted by mock driver'
 $frame=$target.Dev.Frame
 Assert ($frame.Count -eq 20 -and $frame[0] -eq 0x11 -and $frame[1] -eq 3 -and $frame[2] -eq 11 -and $frame[3] -eq 0x1A -and $frame[4] -eq 1) 'exact mouse ChangeHost channel 2 frame'
