@@ -274,6 +274,23 @@ function Test-BoltPending($State, [string]$Nonce, [long]$At, [long]$Window) {
         $At -ge $State.DownAt -and ($At-$State.DownAt) -le $Window)
 }
 
+# Retry discovery, never a ChangeHost command. The original departure window
+# authorizes all attempts; a late ACK cannot extend it.
+function Test-BoltProbeDue($State, [string]$Nonce, [long]$At, [long]$Window,
+    [long]$NextProbeAt, [bool]$CommandPending, [bool]$LinkEventsPending) {
+    return (-not $CommandPending -and -not $LinkEventsPending -and
+        $At -ge $NextProbeAt -and (Test-BoltPending $State $Nonce $At $Window))
+}
+
+# A DOWN/unknown link can be stale after deep sleep. Only a fresh response
+# confirming the actual local channel may override that flag.
+function Test-BoltMouseChannel($Target, [int]$Channel) {
+    if ($null -eq $Target -or $Channel -notin @(1,2)) { return $false }
+    $reply = Invoke-HidppCall $Target.Dev $Target.ReportId $Target.DevIdx $Target.FeatureIdx 0 @() 300
+    return ($null -ne $reply -and $reply.Length -ge 6 -and
+        [int]$reply[4] -ge $Channel -and [int]$reply[5] -eq ($Channel-1))
+}
+
 function Send-BoltPacket($Socket, $Endpoint, [string]$Kind, [string]$Nonce) {
     $payload = "LKS2|$Kind|$LocalChannel|$Nonce"
     $packet = [Text.Encoding]::UTF8.GetBytes("$payload|$(Get-Signature $payload)")
@@ -284,7 +301,6 @@ function Invoke-BoltRelay {
     $listener = $null
     $socket = $null
     $prepared = $null
-    $preparedFor = $null
     $sent = $null
     $mouseLink = $null
     try {
@@ -309,9 +325,11 @@ function Invoke-BoltRelay {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $window = 8000L
         $confirmed = $null
+        $probeAttempts = 0
+        $nextProbeAt = 0L
         Write-Log "LogiKeySync profile=Bolt channel $LocalChannel <-> $PeerChannel, $LocalIP -> $PeerIP UDP $Port"
         if ($Apply) { Write-Log 'APPLY: relay active.' } else { Write-Log 'DRY RUN: no devices will be switched.' }
-        Write-Log "READY: Bolt link notifications; keyboard slot=$KeyboardSlot, mouse slot=$MouseSlot. No polling; in-process dispatch (Ctrl+C to stop)."
+        Write-Log "READY: Bolt link notifications; keyboard slot=$KeyboardSlot, mouse slot=$MouseSlot. No idle polling; wake verification retry up to 8 s; in-process dispatch (Ctrl+C to stop)."
 
         while ($true) {
             # Drain available reports before considering any network command.
@@ -346,7 +364,12 @@ function Invoke-BoltRelay {
                     }
                     if ($slot -ne $KeyboardSlot) { continue }
                     if (Set-BoltLink $state $up $timer.ElapsedMilliseconds) {
+                        if ($up -and $confirmed -and $probeAttempts -gt 0) {
+                            Write-Log 'Mouse recovery cancelled: keyboard returned.'
+                        }
                         $confirmed = $null
+                        $probeAttempts = 0
+                        $nextProbeAt = 0L
                         if ($up) {
                             Write-Log 'Bolt keyboard link=UP; ready to confirm a fresh peer departure.'
                         } else {
@@ -359,12 +382,12 @@ function Invoke-BoltRelay {
 
             $now = $timer.ElapsedMilliseconds
             if ($state.Nonce -and -not (Test-BoltPending $state $state.Nonce $now $window)) {
-                Write-Log 'Departure expired without peer confirmation; no switch.'
+                if ($confirmed) {
+                    Write-Log "Confirmed departure expired after $probeAttempts mouse verification attempt(s); no switch."
+                } else {
+                    Write-Log 'Departure expired without peer confirmation; no switch.'
+                }
                 $state.Nonce=$null; $confirmed=$null
-            }
-            if ($null -ne $prepared -and ($preparedFor -cne $state.Nonce -or $mouseLink -eq $false)) {
-                $prepared.Dev.Close()
-                $prepared=$null; $preparedFor=$null
             }
             if ($null -ne $sent -and ($now-$sent.At) -gt 2500) {
                 Write-Log 'Mouse DOWN not observed within 2500 ms; no automatic retry.'
@@ -392,50 +415,74 @@ function Invoke-BoltRelay {
                     try { Send-BoltPacket $socket $peerEp 'ACK' $parts[3] }
                     catch { Write-Log "Peer response failed: $($_.Exception.Message)" }
                 } elseif ($parts[1] -ceq 'ACK' -and (Test-BoltPending $state $parts[3] $now $window)) {
-                    $confirmed=$parts[3]
+                    if ($confirmed -cne $parts[3]) {
+                        $confirmed=$parts[3]
+                        $elapsed=$now-$state.DownAt
+                        Write-Log "Authenticated peer keyboard confirmation (local departure +$elapsed ms)."
+                    }
                 }
             }
 
             $now=$timer.ElapsedMilliseconds
             if ($confirmed -and -not $listener.Pending -and (Test-BoltPending $state $confirmed $now $window)) {
-                $elapsed=$now-$state.DownAt
                 if (-not $Apply) {
-                    Write-Log "Authenticated peer keyboard confirmation (local departure +$elapsed ms)."
                     $state.Nonce=$null; $confirmed=$null
                     Write-Log "WOULD SWITCH mouse to channel $PeerChannel (Bolt slot $MouseSlot; no hardware command)."
-                } elseif ($mouseLink -eq $false -or $null -ne $sent) {
-                    Write-Log 'Mouse is not locally linked or a command is still awaiting confirmation; no switch.'
-                    $state.Nonce=$null; $confirmed=$null
-                } else {
-                    if ($null -eq $prepared) {
-                        Write-Log "Authenticated peer keyboard confirmation (local departure +$elapsed ms)."
-                        $prepStart=$timer.ElapsedMilliseconds
-                        try { $prepared=Find-MxBoltSlot -Slot $MouseSlot -Product 'MX Ergo S' }
-                        catch { Write-Log "Mouse target verification failed: $($_.Exception.Message)" }
-                        $prepMs=$timer.ElapsedMilliseconds-$prepStart
-                        if ($null -eq $prepared) {
-                            Write-Log "No verified local mouse after $prepMs ms; no switch."
-                            $state.Nonce=$null; $confirmed=$null
-                        } else {
-                            $preparedFor=$confirmed
-                            Write-Log "Verified Bolt mouse slot $MouseSlot in $prepMs ms."
+                } elseif (Test-BoltProbeDue $state $confirmed $now $window $nextProbeAt ($null -ne $sent) $listener.Pending) {
+                    $probeAttempts++
+                    $prepStart=$timer.ElapsedMilliseconds
+                    try {
+                        $prepared=Find-MxBoltSlot -Slot $MouseSlot -Product 'MX Ergo S'
+                        if ($null -ne $prepared -and $mouseLink -ne $true) {
+                            if (-not (Test-BoltMouseChannel $prepared $LocalChannel)) {
+                                Write-Log 'Mouse link DOWN/unknown and local channel not verified; waiting for wake.'
+                                $prepared.Dev.Close()
+                                $prepared=$null
+                            }
+                        }
+                    } catch {
+                        Write-Log "Mouse target verification failed: $($_.Exception.Message)"
+                        if ($null -ne $prepared) {
+                            $prepared.Dev.Close()
+                            $prepared=$null
                         }
                     }
-                    # Verification may have taken time. Do not send if a queued
-                    # event needs processing or this exact departure expired.
                     $now=$timer.ElapsedMilliseconds
-                    if ($null -ne $prepared -and -not $listener.Pending -and
-                        (Test-BoltPending $state $preparedFor $now $window)) {
+                    $prepMs=$now-$prepStart
+                    # A queued report may cancel the current departure or alter
+                    # the mouse link. Discard the freshly probed handle and let
+                    # the next iteration drain events before trying again.
+                    if ($null -eq $prepared -or $listener.Pending -or
+                        -not (Test-BoltPending $state $confirmed $now $window)) {
+                        if ($null -ne $prepared) {
+                            $prepared.Dev.Close()
+                            $prepared=$null
+                        }
+                        $nextProbeAt=$now+150
+                        if (Test-BoltPending $state $confirmed $now $window) {
+                            Write-Log "Mouse not ready for safe dispatch (attempt $probeAttempts, $prepMs ms); retrying verification."
+                        }
+                    } else {
+                        Write-Log "Verified Bolt mouse slot $MouseSlot in $prepMs ms (attempt $probeAttempts)."
+                        # Re-check after logging: queued return/unpair events and
+                        # the original deadline still take precedence over a write.
+                        $now=$timer.ElapsedMilliseconds
+                        if (-not (Test-BoltProbeDue $state $confirmed $now $window $nextProbeAt ($null -ne $sent) $listener.Pending)) {
+                            $prepared.Dev.Close()
+                            $prepared=$null
+                            $nextProbeAt=$now+150
+                            continue
+                        }
                         $dispatchMs=$now-$state.DownAt
+                        # Consume BEFORE the one write, regardless of its result.
+                        # Only verification may retry, never the ChangeHost frame.
                         $state.Nonce=$null; $confirmed=$null
                         $writeStart=$timer.ElapsedMilliseconds
                         try {
                             if (Send-MxBoltChangeHost $prepared $PeerChannel) {
                                 $writeMs=$timer.ElapsedMilliseconds-$writeStart
-                                # Keeping the device handle alive prevents a
-                                # report still in flight from being lost.
                                 $sent=[pscustomobject]@{Target=$prepared;At=$writeStart}
-                                $prepared=$null; $preparedFor=$null
+                                $prepared=$null
                                 Write-Log "Mouse command accepted: dispatch +$dispatchMs ms after keyboard DOWN; write $writeMs ms; waiting for mouse link=DOWN."
                             } else {
                                 Write-Log 'Mouse command rejected by HID driver; no automatic retry.'
@@ -443,7 +490,7 @@ function Invoke-BoltRelay {
                         } catch { Write-Log "Mouse command failed: $($_.Exception.Message)" }
                         if ($null -ne $prepared) {
                             $prepared.Dev.Close()
-                            $prepared=$null; $preparedFor=$null
+                            $prepared=$null
                         }
                     }
                 }
