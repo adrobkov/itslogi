@@ -45,8 +45,20 @@ param(
     [ValidateNotNullOrEmpty()]
     [string[]]$Name,
 
+    # Exact, unique receiver product for an explicit channel switch.
+    [ValidateNotNullOrEmpty()][string]$ExactReceiverName,
+
+    # Target a known slot on the only Bolt receiver, with exact product validation.
+    [ValidateRange(1,6)][int]$BoltSlot,
+
+    # Use built-in config defaults, ignoring any local name/device filters.
+    [switch]$IgnoreConfig,
+
     # Skip the cached device paths and force a full rescan.
-    [switch]$NoCache
+    [switch]$NoCache,
+
+    # Import the native transport and functions without running the CLI.
+    [switch]$Library
 )
 
 $ErrorActionPreference = 'Stop'
@@ -154,7 +166,7 @@ function Format-MxHex {
 
 # Device enumeration and the C# helper are only needed when the script actually
 # runs; keeping them behind this guard lets tests dot-source the pure helpers.
-if (-not $env:MXSWITCH_TEST) {
+if (-not $env:MXSWITCH_TEST -and -not ('Hid' -as [type])) {
 
 Add-Type -TypeDefinition @'
 using System;
@@ -475,7 +487,7 @@ function Close-MxDevices {
 }
 
 function Get-MxMetadata {
-    param($Dev, $Iface, [int]$ReportId, [int]$DevIdx)
+    param($Dev, $Iface, [int]$ReportId, [int]$DevIdx, [switch]$ProductOnly)
     $product = Resolve-MxProduct $Iface.Product $Iface.Pid
     $identity = ($Iface.Path.ToLowerInvariant() -replace '&col[0-9a-f]{2}', '') + ":$DevIdx"
     if ($DevIdx -ne 255) {
@@ -496,6 +508,7 @@ function Get-MxMetadata {
             }
         }
     }
+    if ($ProductOnly) { return [pscustomobject]@{ Product = $product; Identity = $identity } }
     $idx = Resolve-MxFeature $Dev $ReportId $DevIdx 0x0003
     if ($idx) {
         $r = Invoke-HidppCall $Dev $ReportId $DevIdx $idx 0
@@ -504,6 +517,43 @@ function Get-MxMetadata {
         }
     }
     [pscustomobject]@{ Product = $product; Identity = $identity }
+}
+
+function Select-MxExactReceiver {
+    param($Contexts, [string]$Product)
+    $matches = @($Contexts | Where-Object {
+        $_.DevIdx -in (1..6) -and $_.Iface.Product -ieq $Product
+    })
+    if ($matches.Count -eq 1) { return $matches[0] }
+    return $null
+}
+
+# A single known Bolt slot avoids probing every inactive host/slot. A live
+# ChangeHost lookup and exact product check are still required before use.
+function Find-MxBoltSlot {
+    param([int]$Slot, [string]$Product)
+    $ifaces = @(Get-MxInterfaces | Where-Object {
+        $_.Pid -eq 0xC548 -and $_.UsagePage -eq 0xFF00 -and
+        $_.Usage -eq 2 -and $_.InLen -eq 20 -and $_.OutLen -eq 20
+    })
+    if ($ifaces.Count -ne 1) { return }
+    $iface = $ifaces[0]
+    $dev = Open-MxDevice $iface
+    $keep = $false
+    try {
+        $idx = Resolve-MxFeature $dev 0x11 $Slot 0x1814
+        if (-not $idx) { $idx = Resolve-MxFeature $dev 0x11 $Slot 0x1814 }
+        if (-not $idx) { return }
+        $metadata = Get-MxMetadata $dev $iface 0x11 $Slot -ProductOnly
+        if ($metadata.Product -ine $Product) { return }
+        $deviceIface = [pscustomobject]@{
+            Path=$iface.Path; Product=$metadata.Product; Pid=$iface.Pid
+            UsagePage=0; Usage=0; InLen=$iface.InLen; OutLen=$iface.OutLen
+        }
+        $keep = $true
+        return [pscustomobject]@{ Dev=$dev; ReportId=0x11; DevIdx=$Slot
+            FeatureIdx=$idx; Iface=$deviceIface }
+    } finally { if (-not $keep) { $dev.Close() } }
 }
 
 # Every slot is discovered before filtering and ranking the peripherals.
@@ -638,6 +688,20 @@ function Show-MxHuman {
 # Main
 # ---------------------------------------------------------------------------
 
+# The verified target is already on this receiver. Submit one explicit
+# ChangeHost frame and let the caller retain the handle until link DOWN.
+# This intentionally does not claim delivery, re-query GetHostInfo, or retry.
+function Send-MxBoltChangeHost {
+    param($Context, [ValidateSet(1,2)][int]$TargetChannel)
+    if ($null -eq $Context -or $Context.ReportId -ne 0x11 -or
+        $Context.DevIdx -notin (1..6) -or $Context.FeatureIdx -notin (1..254) -or
+        $Context.Iface.Pid -ne 0xC548 -or $Context.Iface.Product -ine 'MX Ergo S') {
+        throw 'Not a verified Bolt MX Ergo S target.'
+    }
+    $frame = New-HidppFrame $Context.ReportId $Context.DevIdx $Context.FeatureIdx 1 ([byte[]]@($TargetChannel - 1))
+    return $Context.Dev.Write($frame)
+}
+
 function Invoke-Switch {
     param($Ctx, [int]$TargetChannel, [int]$Attempts = 4)
 
@@ -659,7 +723,7 @@ function Invoke-Switch {
 }
 
 
-if (-not $env:MXSWITCH_TEST) {
+if (-not $env:MXSWITCH_TEST -and -not $Library) {
 
 $modes = @(@($Info, $Status, $List, $Toggle) | Where-Object { $_ })
 if ($modes.Count + [int]$PSBoundParameters.ContainsKey('Channel') -gt 1) {
@@ -667,6 +731,14 @@ if ($modes.Count + [int]$PSBoundParameters.ContainsKey('Channel') -gt 1) {
     exit 2
 }
 
+if ($BoltSlot -and -not $ExactReceiverName) {
+    Write-MxError '-BoltSlot requires -ExactReceiverName and explicit -Channel'
+    exit 2
+}
+if ($List -and $ExactReceiverName) {
+    Write-MxError '-ExactReceiverName cannot be combined with -List'
+    exit 2
+}
 if ($List) {
     $found = [Hid]::Enumerate($VID)
     if (-not $found) { 'No Logitech vendor HID collections found.'; exit 1 }
@@ -678,11 +750,24 @@ if ($List) {
     exit 0
 }
 
+if ($ExactReceiverName) {
+    if (-not $PSBoundParameters.ContainsKey('Channel') -or $All -or $Name -or $Config -or $Info -or $Status -or $List -or $Toggle) {
+        Write-MxError '-ExactReceiverName requires explicit -Channel and cannot be combined with -All, -Name, -Config or other modes'
+        exit 2
+    }
+    $IgnoreConfig = $true
+    $NoCache = $true
+}
+if ($IgnoreConfig -and $Config) {
+    Write-MxError '-IgnoreConfig and -Config are mutually exclusive'
+    exit 2
+}
+
 if ($Config -and -not (Test-Path -LiteralPath $Config -PathType Leaf)) {
     Write-MxError "Config file not found: $Config"; exit 2
 }
-$cfg = Get-MxConfig -Path $(if ($Config) { $Config } else { $ConfigFile })
-Write-Verbose "config: $(if ($Config) { $Config } else { $ConfigFile })"
+$cfg = Get-MxConfig -Path $(if ($IgnoreConfig) { '' } elseif ($Config) { $Config } else { $ConfigFile })
+Write-Verbose "config: $(if ($IgnoreConfig) { 'built-in defaults' } elseif ($Config) { $Config } else { $ConfigFile })"
 $problems = @(Test-MxConfig $cfg)
 if ($problems.Count) { Write-MxError ("Invalid config: " + ($problems -join '; ')); exit 2 }
 $wantAll = $All -or $cfg.device -eq 'all'
@@ -702,7 +787,20 @@ if (-not $Toggle -and -not $Info -and -not $Status -and $Channel -notin @(1,2,3)
     Write-MxError 'Channel must be 1, 2 or 3'; exit 2
 }
 
-$found = @(Find-MxDevices -All:$wantAll -Names $nameFilter)
+$found = if ($BoltSlot) { @(Find-MxBoltSlot -Slot $BoltSlot -Product $ExactReceiverName) } else {
+    @(Find-MxDevices -All:($wantAll -or [bool]$ExactReceiverName) -Names $nameFilter)
+}
+$found = @($found | Where-Object { $null -ne $_ })
+if ($ExactReceiverName) {
+    $target = Select-MxExactReceiver $found $ExactReceiverName
+    if ($null -eq $target) {
+        Close-MxDevices $found
+        Write-MxError 'Exact receiver product was absent or ambiguous; no command sent.'
+        exit 1
+    }
+    Close-MxDevices $found -Keep $target.Dev
+    $found = @($target)
+}
 if ($found.Count -eq 0) {
     Write-MxError ('No Logitech device supporting ChangeHost found. Click the mouse ' +
                    'to wake it, then retry. Run with -List to see what enumerated, ' +
